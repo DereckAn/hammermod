@@ -8,9 +8,9 @@
 //! `HORIZON_SDK_BASE=https://horizon-mirror.nikitagrimm.de cargo horizon-mod build`.
 //!
 //! ponytail: the Fabric config (Mod Menu) is not ported. Outline colours are client settings; the
-//! Miners' Delight chance (5%) is a constant below; sickles always replant ("requires seeds" off). Not ported: the
-//! crack overlay on the extra blocks and the block particles when right-click transforming.
-use std::sync::OnceLock;
+//! Miners' Delight chance (5%) is a constant below; sickles always replant ("requires seeds" off).
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use mod_api::text::TextStyle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,6 +62,9 @@ struct ScrollMode {
 
 static SCROLL: OnceLock<ToServer<ScrollMode>> = OnceLock::new();
 static SWEEP: OnceLock<mod_api::ParticleKey> = OnceLock::new();
+static BLOCK_PARTICLE: OnceLock<mod_api::ParticleKey> = OnceLock::new();
+/// The extra blocks showing cracks, per breaking player, so a changed area clears the old ones.
+static CRACKED: Mutex<Option<HashMap<u128, Vec<[i32; 3]>>>> = Mutex::new(None);
 /// Set while sneak-scrolling, so the outline shows the full area although sneaking means 1x1.
 static SCROLLING: AtomicBool = AtomicBool::new(false);
 
@@ -79,6 +82,7 @@ impl Hooks for Mod {
             .play_to_server_typed(PayloadId(format!("{NS}:scroll_mode")), on_scroll_mode);
         let _ = SCROLL.set(token);
         let _ = SWEEP.set(r.particle_key("minecraft:sweep_attack"));
+        let _ = BLOCK_PARTICLE.set(r.particle_key("minecraft:block"));
         for (key, label, default) in COLOURS {
             let _ = r.register_setting(SettingSpec::color(key, label, default));
         }
@@ -122,6 +126,27 @@ impl Hooks for Mod {
         };
         self.busy.store(false, Ordering::Relaxed);
         flow
+    }
+
+    /// The crack overlay on the extra blocks, at the clicked block's stage.
+    fn block_break_progress_update(&self, host: &mut dyn ServerHost, event: &mut mod_api::BlockBreakProgressUpdateEvent<'_>) {
+        let Some(player) = host.player(event.player) else { return };
+        let Some(level) = player.level(host) else { return };
+        let cracking = (0..=9).contains(&event.progress);
+        let targets = if cracking { extra_targets(host, player, level, event.pos) } else { Vec::new() };
+        let old = CRACKED.lock().unwrap().get_or_insert_with(HashMap::new).remove(&event.player).unwrap_or_default();
+        let base = crack_breaker_base(player);
+        for (i, pos) in old.iter().enumerate() {
+            if !targets.contains(pos) {
+                level.set_break_progress(host, base - i as i32, *pos, -1);
+            }
+        }
+        for (i, pos) in targets.iter().enumerate() {
+            level.set_break_progress(host, base - i as i32, *pos, event.progress);
+        }
+        if !targets.is_empty() {
+            CRACKED.lock().unwrap().get_or_insert_with(HashMap::new).insert(event.player, targets);
+        }
     }
 
     /// Void, Planker, Stripper, Miners' Delight, Melter and Magnet on every block a player breaks.
@@ -182,15 +207,24 @@ impl Hooks for Mod {
         let Some(stack) = click.stack else { return Flow::Continue };
         match host {
             HostSide::Server(host) => {
-                if tool_of(host, stack.item()) != Some(Tool::Paxel) {
-                    return Flow::Continue;
-                }
+                let tool = tool_of(host, stack.item());
                 let Some(player) = host.player(click.player) else { return Flow::Continue };
                 let Some(level) = player.level(host) else { return Flow::Continue };
+                if matches!(tool, Some(Tool::Lumber | Tool::Sickle)) {
+                    // Their template's own right-click does the change; add the particles.
+                    if can_transform(host, tool.unwrap(), player, level, click.pos, click.hit) {
+                        break_particles(host, level, click.pos);
+                    }
+                    return Flow::Continue;
+                }
+                if tool != Some(Tool::Paxel) {
+                    return Flow::Continue;
+                }
                 let sneaking = is_sneaking(host, player);
                 let Some(t) = paxel_transform(host, player, level, click.hand, click.pos, click.hit, sneaking) else {
                     return Flow::Continue;
                 };
+                break_particles(host, level, click.pos);
                 let _ = level.set_block(host, click.pos, t.state, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
                 let at = center(click.pos);
                 level.play_sound(host, &t.sound, at, SoundSource::Blocks, 1.0, 1.0);
@@ -331,22 +365,73 @@ fn mine_area(
     tool: Tool,
     sneaking: bool,
 ) {
-    let radius = if sneaking { 0 } else { mode(stack) };
-    if radius == 0 {
-        return;
-    }
-    let Some(face) = hit_face(host, player, origin) else { return };
-    let Some(origin_hardness) = host.block_states().destroy_speed(origin_state) else { return };
-    let area = area_positions(origin, face, radius, facing(host, player), player_y(host, player), false);
-    for pos in area.into_iter().skip(1) {
+    for pos in area_targets(host, player, level, origin, origin_state, stack, tool, sneaking) {
         if !holds(host, player, stack.item()) {
             break; // the tool broke
         }
-        let Some(state) = level.block_state(host, pos) else { continue };
-        if can_break(host, tool, stack, state, origin_state, origin_hardness) {
-            player.destroy_block(host, pos, false);
-        }
+        player.destroy_block(host, pos, false);
     }
+}
+
+/// The blocks around `origin` that go with it (the clicked block left out).
+fn area_targets(
+    host: &dyn Host,
+    player: PlayerRef,
+    level: mod_api::LevelRef,
+    origin: [i32; 3],
+    origin_state: BlockState,
+    stack: &ItemStack,
+    tool: Tool,
+    sneaking: bool,
+) -> Vec<[i32; 3]> {
+    let radius = if sneaking { 0 } else { mode(stack) };
+    let (Some(face), Some(origin_hardness)) = (hit_face(host, player, origin), host.block_states().destroy_speed(origin_state)) else {
+        return Vec::new();
+    };
+    if radius == 0 {
+        return Vec::new();
+    }
+    area_positions(origin, face, radius, facing(host, player), player_y(host, player), false)
+        .into_iter()
+        .skip(1)
+        .filter(|&pos| level.block_state(host, pos).is_some_and(|s| can_break(host, tool, stack, s, origin_state, origin_hardness)))
+        .collect()
+}
+
+/// The extra blocks a player's current break will take: an area, or a lumber axe's log column.
+/// Plants break instantly, so a sickle's harvest has no cracks.
+fn extra_targets(host: &dyn Host, player: PlayerRef, level: mod_api::LevelRef, origin: [i32; 3]) -> Vec<[i32; 3]> {
+    let (Some(stack), Some(state)) = (main_hand(host, player), level.block_state(host, origin)) else { return Vec::new() };
+    let Some(tool) = tool_of(host, stack.item()) else { return Vec::new() };
+    let sneaking = is_sneaking(host, player);
+    match tool {
+        Tool::Lumber => {
+            let mut out = Vec::new();
+            if !sneaking && mode(&stack) == 0 && is_trunk(host, state) {
+                let mut pos = up(origin);
+                while level.block_state(host, pos).is_some_and(|s| s.block() == state.block()) {
+                    out.push(pos);
+                    pos = up(pos);
+                }
+            }
+            out
+        }
+        Tool::Sickle if plant_kind(host, level, origin, state) != 0 => Vec::new(),
+        _ => area_targets(host, player, level, origin, state, &stack, tool, sneaking),
+    }
+}
+
+/// Vanilla keys cracks by breaker, one block each, so every extra block gets its own stable
+/// negative id from the player's entity id.
+fn crack_breaker_base(player: PlayerRef) -> i32 {
+    let id = player.entity().id() as i32;
+    -1_000_000 - id.wrapping_mul(128)
+}
+
+/// The block-break particles of the block at `pos` (as when stripping or tilling it).
+fn break_particles(host: &mut dyn ServerHost, level: mod_api::LevelRef, pos: [i32; 3]) {
+    let (Some(key), Some(state)) = (BLOCK_PARTICLE.get(), level.block_state(host, pos)) else { return };
+    level.send_particles(host, &mod_api::ParticleOptions::simple(*key), Some(state), center(pos), [0.25; 3], 0.0, 30);
 }
 
 /// Similar hardness (at most 3x) and, except for paxels, the same kind of block: the tool is
